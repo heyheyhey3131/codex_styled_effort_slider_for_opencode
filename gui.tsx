@@ -18,7 +18,6 @@ import {
   isDefaultLevel,
   isOffLevel,
   matchModelFromLabels,
-  nativeEffortValue,
   normalizeEffortId,
   orderVariants,
   sameEffort,
@@ -347,110 +346,79 @@ function findNativeEffortTrigger(composer = findVisibleComposer()) {
   return undefined
 }
 
-function effortMenuItems() {
-  return Array.from(
-    document.querySelectorAll(
-      '[role="menuitem"],[role="option"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="radio"]',
-    ),
-  ).filter((item) => {
-    if (item.closest(".oces")) return false
-    const value = item.getAttribute("value") || item.getAttribute("data-value") || ""
-    const text = effortText(item)
-    return EFFORT_RE.test(text) || EFFORT_RE.test(value) || /默认|預設|低|中|高/.test(text)
-  })
-}
-
-function clickElement(node: Element) {
-  const target = node instanceof HTMLElement ? node : undefined
-  const origin = node.getBoundingClientRect()
-  const x = origin.left + Math.max(2, origin.width / 2)
-  const y = origin.top + Math.max(2, origin.height / 2)
-  const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y }
-  node.dispatchEvent(new PointerEvent("pointerdown", { ...base, pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 1 }))
-  node.dispatchEvent(new MouseEvent("mousedown", { ...base, buttons: 1 }))
-  node.dispatchEvent(new PointerEvent("pointerup", { ...base, pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 0 }))
-  node.dispatchEvent(new MouseEvent("mouseup", base))
-  if (target) target.click()
-  else node.dispatchEvent(new MouseEvent("click", base))
-}
-
-let applyingNative = false
-let nativeWait: MutationObserver | undefined
-let nativeWaitTimer = 0
-
 function nativeEffortMatches(id: string | undefined) {
   const trigger = findNativeEffortTrigger()
   if (!trigger) return false
   return sameEffort(effortText(trigger), id)
 }
 
-function selectNativeEffortItem(id: string | undefined) {
-  const want = nativeEffortValue(id)
-  const item = effortMenuItems().find((node) => {
-    const value = node.getAttribute("value") || node.getAttribute("data-value") || ""
-    if (sameEffort(effortText(node), id)) return true
-    if (!value) return false
-    return sameEffort(value, id) || value === want
+type EffortApplied = "applied" | "started" | "failed"
+
+let appCommand: ((id: string) => boolean) | undefined
+let cycleTicket = 0
+
+function nextPaint() {
+  return new Promise<void>((resolve) => {
+    window.requestAnimationFrame(() => window.setTimeout(resolve, 0))
   })
-  if (!item) return false
-  clickElement(item)
-  const inner = item.querySelector("span, div, p, bdi")
-  if (inner && inner !== item) clickElement(inner)
-  return true
 }
 
-function stopNativeWait() {
-  nativeWait?.disconnect()
-  nativeWait = undefined
-  if (nativeWaitTimer) window.clearTimeout(nativeWaitTimer)
-  nativeWaitTimer = 0
+/**
+ * Whether the app's own variant command can reach `id`. It walks named variants only, so `Default` is out of reach.
+ */
+function canCycleEffort(id: string | undefined, ladder: string[]) {
+  return Boolean(appCommand) && ladder.length > 1 && normalizeEffortId(id) !== undefined
 }
 
-function waitAndSelectNative(id: string | undefined) {
-  stopNativeWait()
-  if (selectNativeEffortItem(id)) return true
-  nativeWait = new MutationObserver(() => {
-    if (selectNativeEffortItem(id) || nativeEffortMatches(id)) stopNativeWait()
-  })
-  nativeWait.observe(document.body, { childList: true, subtree: true })
-  nativeWaitTimer = window.setTimeout(() => stopNativeWait(), 600)
-  window.requestAnimationFrame(() => selectNativeEffortItem(id))
-  window.setTimeout(() => selectNativeEffortItem(id), 48)
-  return true
-}
-
-function applyNativeEffort(id: string | undefined) {
-  const trigger = findNativeEffortTrigger()
-  if (!trigger) return false
-  if (nativeEffortMatches(id)) return true
-  if (applyingNative) return waitAndSelectNative(id)
-  applyingNative = true
-  const finish = () => {
-    applyingNative = false
+/**
+ * Steps the app's own variant control to `id`, one variant at a time. A draft session has no composer API, and its
+ * variant menu is the only other way to change the effort, so this walks the control instead of opening that menu.
+ */
+async function cycleNativeEffort(id: string | undefined, ladder: string[], done?: (ok: boolean) => void) {
+  const ticket = ++cycleTicket
+  const run = appCommand
+  const target = normalizeEffortId(id)
+  const finish = (ok: boolean) => {
+    if (ticket === cycleTicket) done?.(ok)
+    return ok
   }
-  if (selectNativeEffortItem(id)) {
-    finish()
-    return true
+  if (!run || !canCycleEffort(target, ladder)) return finish(false)
+  for (let step = 0; step <= ladder.length; step += 1) {
+    if (ticket !== cycleTicket) return false
+    if (sameEffort(scrapeEffortLabel(), target)) return finish(true)
+    if (!run("model.variant.cycle")) return finish(false)
+    await nextPaint()
   }
-  clickElement(trigger)
-  waitAndSelectNative(id)
-  window.setTimeout(finish, 80)
-  return true
+  return finish(ticket === cycleTicket && sameEffort(scrapeEffortLabel(), target))
 }
 
-function applyComposerVariant(view: any, id: string | undefined) {
+/**
+ * Sets the effort through the composer API, which updates the composer at once and never opens the native variant
+ * menu. A draft session has no composer yet, so the app's own variant command is stepped instead.
+ */
+function applyComposerVariant(
+  view: any,
+  id: string | undefined,
+  ladder: string[],
+  done?: (ok: boolean) => void,
+): EffortApplied {
   const next = normalizeEffortId(id)
-  if (view?.setVariant && view.setVariant(next) !== false) return true
-  const selected = view?.model?.()
-  if (selected?.providerID && selected?.modelID && next !== undefined && view?.setModel) {
+  if (!view) {
+    if (!canCycleEffort(next, ladder)) return "failed"
+    void cycleNativeEffort(next, ladder, done)
+    return "started"
+  }
+  if (view.setVariant && view.setVariant(next) !== false) return "applied"
+  const selected = view.model?.()
+  if (selected?.providerID && selected?.modelID && next !== undefined && view.setModel) {
     const ok = view.setModel({
       providerID: selected.providerID,
       modelID: selected.modelID,
       variant: next,
     })
-    if (ok !== false) return true
+    if (ok !== false) return "applied"
   }
-  return applyNativeEffort(next)
+  return "failed"
 }
 
 const HOST_CLASS = "oces-host"
@@ -569,6 +537,7 @@ function Slider(props: { context: any }) {
   const [nonce, setNonce] = createSignal(0)
   const [boundKey, setBoundKey] = createSignal("")
   const [nativeTick, setNativeTick] = createSignal(0)
+  const [visit, setVisit] = createSignal("")
   let lastNative = ""
   let track: HTMLDivElement | undefined
 
@@ -584,13 +553,27 @@ function Slider(props: { context: any }) {
   }
   const current = () => clampEffort(rawCurrent(), variants())
 
+  /** A stepped-native fallback that never landed leaves the knob showing a level the app did not take. */
+  const settle = (ok: boolean) => {
+    if (!ok) setPending(UNSET)
+  }
+
+  // Opening another conversation needs no restore: the app keeps the model and variant each session used. Only the
+  // transient hold from the previous conversation has to go.
+  createEffect(() => {
+    const key = session()?.key ?? ""
+    if (key === visit()) return
+    setVisit(key)
+    setPending(UNSET)
+    lastNative = ""
+  })
+
   createEffect(() => {
     const key = selectionKey(model())
     const prev = boundKey()
     if (!key || !prev || key === prev) return
     setPending(UNSET)
     setBoundKey(key)
-    composer()?.setVariant?.(undefined)
   })
 
   createEffect(() => {
@@ -612,10 +595,7 @@ function Slider(props: { context: any }) {
         setVariants((prev) => (prev.join("\0") === next.join("\0") ? prev : next))
         setBoundKey(key)
         const raw = modelChanged ? selected?.variant : pending() !== UNSET ? pending() : selected?.variant ?? scrapeEffortLabel()
-        if (next.length && !effortAllowed(raw, next)) {
-          setPending(UNSET)
-          applyComposerVariant(composer(), undefined)
-        }
+        if (next.length && !effortAllowed(raw, next)) setPending(UNSET)
       } catch {
         if (!cancelled && !boundKey()) setVariants([])
       }
@@ -633,13 +613,12 @@ function Slider(props: { context: any }) {
       if (hold === UNSET || dragging()) return
       if (!effortAllowed(hold, variants())) {
         setPending(UNSET)
-        applyComposerVariant(composer(), undefined)
         return
       }
       const view = composer()
       const next = normalizeEffortId(hold)
-      if (view?.setVariant && view.setVariant(next) !== false) setPending(UNSET)
-      else if (nativeEffortMatches(hold)) setPending(UNSET)
+      const applied = applyComposerVariant(view, next, effortLadder(variants()), settle)
+      if (applied === "applied" || applied === "failed") setPending(UNSET)
     }, 600)
     onCleanup(() => window.clearInterval(timer))
   })
@@ -649,16 +628,11 @@ function Slider(props: { context: any }) {
     if (hold === UNSET || dragging()) return
     if (!effortAllowed(hold, variants())) {
       setPending(UNSET)
-      applyComposerVariant(composer(), undefined)
       return
     }
-    const view = composer()
     const next = normalizeEffortId(hold)
-    if (view?.setVariant && view.setVariant(next) !== false) {
-      setPending(UNSET)
-      return
-    }
-    if (nativeEffortMatches(hold)) setPending(UNSET)
+    const applied = applyComposerVariant(composer(), next, effortLadder(variants()), settle)
+    if (applied === "applied" || applied === "failed") setPending(UNSET)
   })
 
   const ladder = createMemo(() => effortLadder(variants()))
@@ -769,11 +743,16 @@ function Slider(props: { context: any }) {
     if (!id) return
     const next = normalizeEffortId(id)
     const now = normalizeEffortId(current())
-    if (String(next ?? "") === String(now ?? "") && (!persist || nativeEffortMatches(next))) return
+    if (String(next ?? "") === String(now ?? "") && (!persist || nativeEffortMatches(next))) {
+      if (persist) setPending(UNSET)
+      return
+    }
     setPending(next)
-    if (composer()?.setVariant) composer()?.setVariant(next)
+    const applied = applyComposerVariant(composer(), next, list, (ok) => {
+      if (!ok) setPending(UNSET)
+    })
     if (!persist) return
-    if (applyComposerVariant(composer(), next) || nativeEffortMatches(next)) setPending(UNSET)
+    if (applied === "applied" || applied === "failed") setPending(UNSET)
   }
 
   const posFromEvent = (event: PointerEvent) => {
@@ -937,6 +916,7 @@ export default Plugin.define({
     },
   },
   setup(ctx) {
+    appCommand = (id) => ctx.commands.run(id)
     ctx.add(Style, CSS)
     ctx.add(Slot, {
       at: "window.bottom",
@@ -965,11 +945,11 @@ export default Plugin.define({
         ctx.toast.show({ title: ctx.t("command.set"), message: ctx.t("toast.unavailable"), variant: "warning" })
         return
       }
-      const at = currentIndex(variants, model?.variant)
+      const at = currentIndex(variants, model ? model.variant : scrapeEffortLabel())
       const next = variants[Math.max(0, Math.min(variants.length - 1, (at < 0 ? 0 : at) + delta))]
       if (!next) return
       const value = normalizeEffortId(next)
-      if (applyComposerVariant(ctx.screen.current()?.composer, value)) return
+      if (applyComposerVariant(ctx.screen.current()?.composer, value, variants) !== "failed") return
       ctx.toast.show({ title: ctx.t("command.set"), message: `Cannot set ${displayLabel(value)}`, variant: "error" })
     }
 
